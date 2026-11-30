@@ -441,11 +441,12 @@ const deptLine=code=>(deptOf(code)||{}).line||'';
 const costPart=c=>S.parts.find(p=>p.erp&&p.erp.split(/[,;\s]+/).filter(Boolean).indexOf(c.itemCode)>=0)||null;
 function csEff(c){if(c.status==='removed')return 'removed';if(c.status==='machine'&&mById(c.machine))return 'machine';if(c.status==='line')return 'line';return NOW()-c.importedAt>=S.costCfg.autoDays*DAY?'auto':'new'}
 const csLine=c=>c.status==='machine'&&mById(c.machine)?mById(c.machine).line:deptLine(c.dpt);
-const csLoggedNear=(c,p)=>S.txns.some(t=>t.partId===p.id&&t.type==='Issue to machine'&&Math.abs(t.t-c.t)<=5*DAY);
+const csLoggedNear=(c,p)=>S.txns.some(t=>t.partId===p.id&&t.type==='Issue to machine'&&t.src!=='cost'&&Math.abs(t.t-c.t)<=5*DAY);
 function csFlags(c){const f=[],p=costPart(c);if(!c.mrn)f.push('No MRN');if(c.dup)f.push('Repeated line');if(c.type==='return')f.push('Return or receipt');if(c.unit>S.costCfg.threshold)f.push('High value');
+  if(p&&c.status==='machine'&&mById(c.machine)&&(p.compat||[]).indexOf(c.machine)<0)f.push('Not listed for '+c.machine);
   if(p&&c.type==='issue'){if(p.cost>0&&Math.abs(c.unit/p.cost-1)>0.15)f.push('Price differs');if(!csLoggedNear(c,p))f.push('Not logged in app')}return f}
 function csSugg(c){if(c.type!=='issue')return null;const p=costPart(c);if(!p)return null;const line=deptLine(c.dpt);
-  const ms=Array.from(new Set(S.txns.filter(t=>t.partId===p.id&&t.type==='Issue to machine'&&t.machine&&Math.abs(t.t-c.t)<=3*DAY&&(!line||(mById(t.machine)||{}).line===line)).map(t=>t.machine))).filter(id=>mById(id));
+  const ms=Array.from(new Set(S.txns.filter(t=>t.partId===p.id&&t.type==='Issue to machine'&&t.src!=='cost'&&t.machine&&Math.abs(t.t-c.t)<=3*DAY&&(!line||(mById(t.machine)||{}).line===line)).map(t=>t.machine))).filter(id=>mById(id));
   if(ms.length===1)return {m:ms[0],why:'You logged an issue of this part around that date'};
   const cm=p.compat.filter(id=>mById(id)&&(mById(id).line===line));if(line&&cm.length===1)return {m:cm[0],why:'Only machine on this line that uses this part'};return null}
 function csMonthKey(t){const d=new Date(t);return d.getFullYear()+'-'+p2(d.getMonth()+1)}
@@ -476,9 +477,34 @@ async function importCostFile(file){
     if(!added){toast(dups?'Nothing new. All '+dups+' rows for your departments were already imported.':'No rows found for your departments ('+S.costCfg.depts.map(d=>d.code).join(', ')+'). Use Departments to add codes.');return}
     ui.csRange='all';ui.csStatus='new';ui.csLimit=0;commit();toast('Imported '+added+' cost lines'+(dups?' ('+dups+' already imported)':'')+'. Assign each one to a machine.')}
   catch(e){toast('Could not read that file')}}
-function assignCost(ids,val){if(!val||!ids.length)return;const set=new Set(ids);let n=0;
-  S.costs.forEach(c=>{if(!set.has(c.id))return;n++;if(val==='__remove'){c.status='removed';c.machine=''}else if(val==='__line'){c.status='line';c.machine=''}else if(val==='__new'){c.status='new';c.machine='';c.importedAt=NOW()}else{c.status='machine';c.machine=val}c.decidedAt=NOW()});
-  ui.csSel={};commit();toast(n+(n>1?' cost lines ':' cost line ')+(val==='__remove'?'removed from your costs':val==='__line'?'set to line common':val==='__new'?'moved back to assign':'assigned to '+val))}
+const guessCat=d=>/bearing|belt|wheel|chain|gear|shaft|roller|coupling|bush|spring|seal/i.test(d)?'Mechanical':/cylinder|valve|pneumatic|air |fitting|hose/i.test(d)?'Pneumatic':/sensor|proximity|cable|relay|motor|drive|contactor|switch|fuse|breaker|encoder|plc|inverter|lamp|light/i.test(d)?'Electrical':'General';
+function costSync(c){/* keeps the spare part list in step with where a cost line was assigned */
+  S.txns=S.txns.filter(t=>t.costId!==c.id);
+  if(c.status!=='machine'||!mById(c.machine)||c.type!=='issue')return null;
+  let p=costPart(c),made=false;
+  if(!p){const cat=guessCat(c.desc);p={id:newId('P'),code:autoCode(cat),pn:'',name:String(c.desc||c.itemCode).trim(),brand:'',cat,serialized:false,repairable:false,cost:Math.round(c.unit||0),stock:0,byLine:{},min:0,reorder:0,max:1,loc:'',lead:30,supplier:'',compat:[c.machine],erp:c.itemCode,fitted:{},chain:0,auto:true,autoAt:NOW(),autoFrom:c.machine,autoSeen:false};p.byLine[MAIN]=0;S.parts.push(p);made=true}
+  S.txns.push({id:newId('tx'),t:c.t,partId:p.id,type:'Issue to machine',qty:-c.qty,machine:c.machine,ref:'From cost report'+(c.mrn?' · MRN '+c.mrn:''),by:c.by||'Cost report',loc:'',nostock:true,src:'cost',costId:c.id});
+  return {p,made,notListed:!made&&(p.compat||[]).indexOf(c.machine)<0}}
+function assignCost(ids,val){if(!val||!ids.length)return;const set=new Set(ids);let n=0;const made=[],notl={};
+  S.costs.forEach(c=>{if(!set.has(c.id))return;n++;if(val==='__remove'){c.status='removed';c.machine=''}else if(val==='__line'){c.status='line';c.machine=''}else if(val==='__new'){c.status='new';c.machine='';c.importedAt=NOW()}else{c.status='machine';c.machine=val}c.decidedAt=NOW();
+    const r=costSync(c);if(r){if(r.made)made.push(r.p);if(r.notListed){const k=r.p.id+'|'+c.machine;notl[k]={p:r.p,m:c.machine}}}});
+  ui.csSel={};commit();
+  toast(n+(n>1?' cost lines ':' cost line ')+(val==='__remove'?'removed from your costs':val==='__line'?'set to line common':val==='__new'?'moved back to assign':'assigned to '+val)+(made.length?'. '+made.length+' new spare part'+(made.length>1?'s':'')+' added automatically':''));
+  const nl=Object.values(notl);if(nl.length)notListedAsk(nl)}
+function notListedAsk(nl){confirmBox('Not on the spare part list for this machine','<b>'+nl.map(x=>esc(x.p.name)+' ('+esc(x.p.code)+') is not listed for '+esc(x.m)+' (it is listed for '+(esc((x.p.compat||[]).join(', '))||'no machines')+')').join('</b><br><b>')+'</b>.<br><br>Add the machine to the spare part so its list stays correct?','Add to spare part',()=>{nl.forEach(x=>{if((x.p.compat||[]).indexOf(x.m)<0)x.p.compat=(x.p.compat||[]).concat(x.m)});commit();toast('Spare part list updated')})}
+function csSplitForm(id){const c=S.costs.find(x=>x.id===id);if(!c)return;const nr=Math.min(8,Math.max(2,Math.ceil(c.qty))),per=c.qty/nr,line=deptLine(c.dpt),ms=S.machines.slice().sort((a,b)=>(a.line===line?0:1)-(b.line===line?0:1)||a.id.localeCompare(b.id));
+  modal('Split '+c.qty+' '+esc(c.uom||'items')+' across machines',`<div class="field full"><div class="sub">${esc(c.desc)}</div><div class="sub">Pick a machine for each unit or group of units. Use the same machine on two rows if needed. Leave a row on "Skip" to keep those units waiting.</div></div>
+    ${Array.from({length:nr},(_,i)=>`<div class="field"><label for="sm_${i}">Machine ${i+1}</label><select id="sm_${i}" name="m${i}"><option value="">Skip</option>${ms.map(m=>`<option value="${esc(m.id)}">${esc(m.id+' · '+m.name)}</option>`).join('')}</select></div><div class="field"><label for="sq_${i}">Quantity</label><input id="sq_${i}" type="number" step="any" min="0" name="q${i}" value="${+per.toFixed(3)}"></div>`).join('')}`,fd=>{
+    const rows=[];let tot=0;for(let i=0;i<nr;i++){const m=fd.get('m'+i),q=parseFloat(fd.get('q'+i))||0;if(m&&q>0){rows.push({m,q});tot+=q}}
+    if(!rows.length)return 'Choose a machine for at least one row.';if(tot>c.qty+1e-6)return 'The quantities add up to '+(+tot.toFixed(3))+', more than the '+c.qty+' on this line.';
+    const rem=+(c.qty-tot).toFixed(6),vu=c.value/c.qty,made=[],notl={};let k=0;
+    const put=(x,r)=>{x.qty=r.q;x.value=vu*r.q;x.status='machine';x.machine=r.m;x.decidedAt=NOW()};
+    const clones=[];rows.forEach((r,i)=>{if(i===0&&rem<=1e-6){put(c,r);clones.push(c)}else{const x=Object.assign({},c,{id:c.id+'-s'+(++k)+'-'+Math.random().toString(36).slice(2,5),key:c.key+'#s'+k,splitOf:c.id});put(x,r);S.costs.push(x);clones.push(x)}});
+    if(rem>1e-6){c.qty=rem;c.value=vu*rem}
+    clones.forEach(x=>{const r=costSync(x);if(r){if(r.made)made.push(r.p);if(r.notListed)notl[r.p.id+'|'+x.machine]={p:r.p,m:x.machine}}});
+    commit();toast('Split into '+rows.length+' machine'+(rows.length>1?'s':'')+(rem>1e-6?'. '+(+rem.toFixed(3))+' still waiting':'')+(made.length?'. '+made.length+' new spare part'+(made.length>1?'s':'')+' added automatically':''));const nl=Object.values(notl);if(nl.length)notListedAsk(nl)},{submit:'Split and assign'})}
+function autoPartsCard(){const a=S.parts.filter(p=>p.auto&&!p.autoSeen);if(!a.length)return '';
+  return `<div class="card" style="margin-bottom:14px;border-color:var(--accent)"><div class="card-b"><div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center"><b>${a.length} spare part${a.length>1?'s were':' was'} added automatically from your cost report</b><button class="btn sm" data-act="autoSeen">Got it</button></div><div class="sub" style="margin:4px 0 6px">Stock is 0 and they are listed for the machine you assigned. Open one to add stock, a better name or more machines.</div>${a.slice(0,10).map(p=>`<div><button class="link" data-act="openPart" data-id="${p.id}">${esc(p.code)} · ${esc(p.name)}</button> <span class="sub">${esc(p.autoFrom||'')}${p.erp?' · '+esc(p.erp):''}</span></div>`).join('')}${a.length>10?`<div class="sub">and ${a.length-10} more</div>`:''}</div></div>`}
 function csOpts(c,sel){const line=deptLine(c.dpt),inL=S.machines.filter(m=>m.line===line),ot=S.machines.filter(m=>m.line!==line),mo=a=>a.map(m=>`<option value="${esc(m.id)}"${m.id===sel?' selected':''}>${esc(m.id+' · '+m.name)}</option>`).join('');
   return `<option value=""${!sel?' selected':''}>Choose…</option><option value="__line"${sel==='__line'?' selected':''}>Whole line (common)</option><option value="__remove">Remove (not mine)</option>${line&&inL.length?`<optgroup label="${esc((lById(line)||{}).name||'This line')}">${mo(inL)}</optgroup>`:''}${ot.length?`<optgroup label="${line?'Other machines':'Machines'}">${mo(line?ot:S.machines)}</optgroup>`:''}`}
 function csFiltered(){
@@ -499,10 +525,10 @@ function csResults(){
   const mrows=Object.keys(bm).map(id=>({k:id,label:id+' · '+(mById(id)||{}).name,v:bm[id].v,n:bm[id].n,m:1})).concat(Object.keys(bl).map(k=>({k,label:'Common · '+(k?locName(k):'Section (no line)'),v:bl[k].v,n:bl[k].n}))).sort((a,b)=>b.v-a.v);
   // alerts
   const fc={};pr.forEach(c=>csFlags(c).forEach(f=>{fc[f]=(fc[f]||0)+1}));
-  const months=new Set(S.costs.map(c=>c.month)),miss=S.txns.filter(t=>t.type==='Issue to machine'&&months.has(csMonthKey(t.t))).filter(t=>{const p=pById(t.partId);if(!p||!p.erp)return false;return !S.costs.some(c=>c.type==='issue'&&costPart(c)===p&&Math.abs(c.t-t.t)<=5*DAY)});
+  const months=new Set(S.costs.map(c=>c.month)),miss=S.txns.filter(t=>t.type==='Issue to machine'&&t.src!=='cost'&&months.has(csMonthKey(t.t))).filter(t=>{const p=pById(t.partId);if(!p||!p.erp)return false;return !S.costs.some(c=>c.type==='issue'&&costPart(c)===p&&Math.abs(c.t-t.t)<=5*DAY)});
   const rows=csFiltered(),lim=ui.csLimit||100,vis=rows.slice(0,lim),sel=ui.csSel||{},nsel=Object.keys(sel).filter(k=>sel[k]).length;
   const flagBtns=Object.keys(fc).sort().map(f=>`<button class="chip ${f==='High value'?'crit':'warn'}" data-act="csFlag" data-v="${esc(f)}" aria-pressed="${ui.csFlag===f}" style="border:0;cursor:pointer${ui.csFlag===f?';outline:2px solid currentColor':''}">${esc(f)} · ${fc[f]}</button>`).join(' ');
-  return `<div class="kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px">
+  return autoPartsCard()+`<div class="kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px">
     <div class="card"><div class="card-b"><div class="sub">Total spare cost</div><div class="mono" style="font-size:20px;font-weight:600">${lkr(sum(pr))}</div><div class="sub">${pr.length} lines in this period</div></div></div>
     <div class="card"><div class="card-b"><div class="sub">On machines</div><div class="mono" style="font-size:20px;font-weight:600">${lkr(sum(mach))}</div><div class="sub">${mach.length} lines</div></div></div>
     <div class="card"><div class="card-b"><div class="sub">Line or section common</div><div class="mono" style="font-size:20px;font-weight:600">${lkr(sum(com))}</div><div class="sub">${com.length} lines</div></div></div>
@@ -514,7 +540,7 @@ function csResults(){
     return `<tr><td><input type="checkbox" data-csel="${c.id}" ${sel[c.id]?'checked':''} aria-label="Select"></td>
       <td><div class="sub mono">${fDate(c.t)} · ${c.mrn?'MRN '+esc(c.mrn):'No MRN'} · ${esc(c.dptName)} ${esc(c.dpt)}${deptLine(c.dpt)?' · '+esc(locShort(deptLine(c.dpt))):''}</div><div class="name">${esc(c.desc)}</div><div class="sub mono">${esc(c.itemCode)}${p?' · '+esc(p.name):' · <button class="link" data-act="csLink" data-id="'+c.id+'">Link to a spare</button>'}</div>${fl.length?`<div>${fl.map(f=>`<span class="chip ${f==='High value'?'crit':'warn'} plain" style="font-size:11px;padding:0 7px;margin:2px 4px 0 0${f==='High value'?';font-weight:700':''}">${esc(f==='High value'?'High value · '+lkr(c.unit)+' each':f)}</span>`).join('')}</div>`:''}</td>
       <td class="r mono" style="white-space:nowrap">${lkr(c.value)}<div class="sub">${c.type==='return'?'−':''}${c.qty} ${esc(c.uom)} × ${lkr(c.unit)}</div></td>
-      <td class="mcell">${e==='removed'?`<span class="sub">Removed</span> <button class="btn sm ghost" data-act="csRestore" data-id="${c.id}">Restore</button>`:`${e==='auto'?'<div class="sub" style="margin-bottom:3px">Auto: line common</div>':''}<select data-cs="${c.id}" aria-label="Machine">${csOpts(c,e==='machine'?c.machine:e==='line'?'__line':'')}</select>${sg?`<div style="margin-top:4px"><button class="btn sm" data-act="csAccept" data-id="${c.id}" data-m="${esc(sg.m)}" title="${esc(sg.why)}">Suggested: ${esc(sg.m)}</button></div>`:''}`}</td></tr>`}).join('')}</tbody></table></div></div>
+      <td class="mcell">${e==='removed'?`<span class="sub">Removed</span> <button class="btn sm ghost" data-act="csRestore" data-id="${c.id}">Restore</button>`:`${e==='auto'?'<div class="sub" style="margin-bottom:3px">Auto: line common</div>':''}<select data-cs="${c.id}" aria-label="Machine">${csOpts(c,e==='machine'?c.machine:e==='line'?'__line':'')}</select>${c.type==='issue'&&c.qty>1?`<div style="margin-top:4px"><button class="btn sm" data-act="csSplit" data-id="${c.id}">Split ${c.qty} across machines</button></div>`:''}${sg?`<div style="margin-top:4px"><button class="btn sm" data-act="csAccept" data-id="${c.id}" data-m="${esc(sg.m)}" title="${esc(sg.why)}">Suggested: ${esc(sg.m)}</button></div>`:''}`}</td></tr>`}).join('')}</tbody></table></div></div>
     ${rows.length>lim?`<div style="text-align:center;margin-top:12px"><button class="btn" data-act="csMore">Show more (${rows.length-lim} left)</button></div>`:''}`
    :`<div class="empty">${ui.csStatus==='new'?'Nothing is waiting for a machine in this view.':'No cost lines match these filters.'}</div>`}`}
 function vCosts(){
@@ -1397,7 +1423,7 @@ function partsResults(){
 }
 function vParts(){
   const al=alertParts();
-  return `<div class="grid g-kpi">
+  return autoPartsCard()+`<div class="grid g-kpi">
     ${kpi('Part numbers',S.parts.length,'','')}
     ${kpi('Out of stock',S.parts.filter(p=>p.stock<=0).length,'','',S.parts.some(p=>p.stock<=0)?'bad':'good')}
     ${kpi('Critical',S.parts.filter(p=>stock(p).k==='Critical').length,'','at or below minimum',S.parts.some(p=>stock(p).k==='Critical')?'bad':'good')}
@@ -1650,7 +1676,7 @@ const ACT={
  csImport:()=>{const f=$('#costFile');if(f)f.click()},csDepts:()=>costDeptForm(),csLink:b=>csLinkForm(b.dataset.id),csMore:()=>{ui.csLimit=(ui.csLimit||100)+100;csRefresh()},
  csFlag:b=>{ui.csFlag=ui.csFlag===b.dataset.v?'':b.dataset.v;if(ui.csFlag&&ui.csStatus==='new'){}csRefresh()},csClearSel:()=>{ui.csSel={};csRefresh()},
  csBulkApply:()=>{const v=($('#csBulk')||{}).value,ids=Object.keys(ui.csSel||{}).filter(k=>ui.csSel[k]);if(!v){toast('Choose where to assign the selected lines');return}assignCost(ids,v)},
- csRestore:b=>assignCost([b.dataset.id],'__new'),csAccept:b=>assignCost([b.dataset.id],b.dataset.m),
+ csSplit:b=>csSplitForm(b.dataset.id),autoSeen:()=>{S.parts.forEach(p=>{if(p.auto)p.autoSeen=true});commit()},csRestore:b=>assignCost([b.dataset.id],'__new'),csAccept:b=>assignCost([b.dataset.id],b.dataset.m),
  hsMore:()=>{ui.hsLimit=(ui.hsLimit||100)+100;render()},
  hsForMachine:b=>{Object.assign(ui,{hsQ:'',hsType:'',hsMachine:b.dataset.id,hsRange:'all',hsLimit:0,view:'history'});closeDrawer();render();window.scrollTo(0,0);try{history.replaceState(null,'','#history')}catch(e){}},
  hsForPart:b=>{const p=pById(b.dataset.id);Object.assign(ui,{hsQ:p?p.code:'',hsType:'',hsMachine:'',hsRange:'all',hsLimit:0,view:'history'});closeDrawer();render();window.scrollTo(0,0);try{history.replaceState(null,'','#history')}catch(e){}},
