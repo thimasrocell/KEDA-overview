@@ -471,7 +471,7 @@ async function importCostFile(file){
       const base=[mrn,item,code,q,t].join('|');occ[base]=(occ[base]||0)+1;const key=base+'#'+occ[base];
       const gk=[mrn,item,code].join('|');grp[gk]=(grp[gk]||0)+1;
       if(have.has(key)){dups++;return}
-      out.push({id:'cs-'+Date.now().toString(36)+'-'+out.length,key,gk,t,month:csMonthKey(t),mrn,dpt:code,dptName:names[code]||String(g(r,'Dpt Name')||''),itemCode:item,desc:String(g(r,'Description')||'').trim(),uom:g(r,'UOM')||'',qty:Math.abs(q),unit,value:-val,type:q<0?'issue':'return',by:String(g(r,'Created By')||''),loc:String(g(r,'Locator')||''),status:'new',machine:'',importedAt:NOW(),dup:false})});
+      out.push({id:'cs-'+Date.now().toString(36)+'-'+out.length,key,gk,t,month:csMonthKey(t),mrn,dpt:code,dptName:names[code]||String(g(r,'Dpt Name')||''),itemCode:item,desc:String(g(r,'Description')||'').trim(),uom:g(r,'UOM')||'',qty:Math.abs(q),unit:Math.abs(unit),value:(tt=>tt==='issue'?Math.abs(val):-Math.abs(val))(/receipt|return/i.test(String(g(r,'Trans Type')||''))?'return':/issue/i.test(String(g(r,'Trans Type')||''))?'issue':(q<0?'issue':'return')),type:/receipt|return/i.test(String(g(r,'Trans Type')||''))?'return':/issue/i.test(String(g(r,'Trans Type')||''))?'issue':(q<0?'issue':'return'),by:String(g(r,'Created By')||''),loc:String(g(r,'Locator')||''),status:'new',machine:'',importedAt:NOW(),dup:false})});
     out.forEach(c=>{if(c.mrn&&grp[c.gk]>1)c.dup=true;delete c.gk});
     out.forEach(c=>S.costs.push(c));added=out.length;
     if(!added){toast(dups?'Nothing new. All '+dups+' rows for your departments were already imported.':'No rows found for your departments ('+S.costCfg.depts.map(d=>d.code).join(', ')+'). Use Departments to add codes.');return}
@@ -715,13 +715,15 @@ const ALIAS_AUTO=30;
 function lineAliases(l){return String(l.aliases||'').split(/[,;]/).map(x=>x.trim()).filter(Boolean)}
 const stopAge=r=>Math.floor((NOW()-Date.parse(r.date+'T00:00:00'))/DAY);
 function stopState(r,s){if(s.cat!=='Breakdown')return 'n/a';if(s.mach==='line')return 'line';if(s.mach&&mById(s.mach))return 'machine';return stopAge(r)>=ALIAS_AUTO?'auto':'pending'}
-const normName=x=>String(x||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+const normName=x=>String(x||'').toLowerCase().replace(/(^|[^0-9])0+(?=[0-9])/g,'$1').replace(/[^a-z0-9]/g,'');
 function matchLine(name){const n=normName(name);if(!n)return null;return S.lines.find(l=>normName(l.name)===n||normName(l.code)===n||lineAliases(l).some(a=>normName(a)===n))||S.lines.find(l=>normName(l.name).indexOf(n)===0||n.indexOf(normName(l.name))===0)||null}
 function stopCat(t){if(/(tea|lunch|dinner|meal|break)\s*(time)?$|\btea time\b|^samples?\b|\bsamples?$/i.test(t))return 'Break or sample';
   if(/change\s*-?over|code change|line chang|size (adjust|change)|tile size|format change|model change/i.test(t))return 'Changeover';
   if(/power\s*(cut|failure|trip|outage)|\bgenerator\b|no power/i.test(t))return 'Power or utility';return 'Breakdown'}
 function splitTop(s){const out=[];let d=0,cur='';for(const ch of s){if(ch==='(')d++;if(ch===')')d=Math.max(0,d-1);if(ch===','&&d===0){out.push(cur);cur=''}else cur+=ch}out.push(cur);return out.map(x=>x.trim()).filter(Boolean)}
-function parseStops(txt){return splitTop(txt).map(item=>{const m=/(\d+(?:\.\d+)?)\s*(?:min|mins|minutes)\b/i.exec(item),h=/(\d+(?:\.\d+)?)\s*(?:hr|hrs|hours?)\b/i.exec(item);
+function mergeStops(items){const out=[];let pend=[];items.forEach(it=>{const timed=/\d+(?:\.\d+)?\s*(?:min|mins|minutes|hr|hrs|hours?)\b/i.test(it)||/[-–]\s*mins?\b/i.test(it);
+    if(timed){out.push(pend.concat(it).join(', '));pend=[]}else pend.push(it)});return out.concat(pend)}
+function parseStops(txt){return mergeStops(splitTop(txt)).map(item=>{const m=/(\d+(?:\.\d+)?)\s*(?:min|mins|minutes)\b/i.exec(item),h=/(\d+(?:\.\d+)?)\s*(?:hr|hrs|hours?)\b/i.exec(item);
     let min=m?Math.round(+m[1]):(h?Math.round(+h[1]*60):null);const text=item.replace(/\s*[-–]\s*(?:\d+(?:\.\d+)?\s*)?(?:min|mins|minutes|hrs?|hours?)\b\.?/i,'').replace(/^[\s\-–]+|[\s\-–]+$/g,'').trim();
     const until=/(?:until|untill|till|upto|up to)\s*(\d{1,2})[.:](\d{2})\s*([ap])?\.?m?/i.exec(item);
     return {text:text||item,min,cat:stopCat(text||item),until:until?until[0]:''}})}
@@ -729,17 +731,17 @@ function parseLineReports(text,o){
   const msgs=chatMessages(text,o.dmy),out=[];
   msgs.forEach(msg=>{const ps=o.shift==='auto'?chatPostShift(msg.t):null,sid=o.shift==='auto'?(ps?ps.id:(S.shifts[0]||{}).id):o.shift,date=ps?ps.date:(msg.t?dayKey(msg.t):o.date);
     let blk=null,collecting=null;const L=msg.lines.join('\n').split('\n');
-    const flush=()=>{if(collecting!==null&&blk){blk.stops=blk.stops.concat(parseStops(collecting.replace(/\)\s*$/,'')));collecting=null}};
+    const flush=()=>{if(collecting!==null&&blk){blk.stops=blk.stops.concat(parseStops(collecting.replace(/^\s*\(/,'').replace(/\)\s*$/,'')));collecting=null}};
     L.forEach(raw=>{const line=raw.trim();
-      if(collecting!==null){if(!line){flush();return}collecting+=' '+line;if(/\)\s*$/.test(line))flush();return}
+      if(collecting!==null){if(!line){if(collecting.trim())flush();return}if(/^.+?\s*[-–]\s*[\d.,]+\s*sqm\s*$/i.test(line)&&!/y[ie]+l?d/i.test(line)){flush()}else{collecting+=' '+line;if(/\)\s*$/.test(line))flush();return}}
       if(!line)return;
       let m=/^(.+?)\s*[-–]\s*([\d.,]+)\s*sqm\s*$/i.exec(line);
-      if(m&&!/y[ie]+ld/i.test(line)){blk={name:m[1].trim(),sqm:Math.round(parseFloat(m[2].replace(/,/g,''))||0),sid,date,prod:[],stops:[],posted:msg.t};out.push(blk);return}
+      if(m&&!/y[ie]+l?d/i.test(line)){blk={name:m[1].trim(),sqm:Math.round(parseFloat(m[2].replace(/,/g,''))||0),sid,date,prod:[],stops:[],posted:msg.t};out.push(blk);return}
       if(!blk)return;
-      m=/^(.+?)\s+y[ie]+ld\s*[-–:]\s*(\d+(?:\.\d+)?)\s*%\s*(?:\(\s*([\d.,]*)\s*sqm\s*\)?)?/i.exec(line);
+      m=/^(.+?)\s*[-–]?\s*y[ie]+l?d\s*[-–:]?\s*(\d+(?:\.\d+)?)\s*%\s*(?:[-–]?\s*\(?\s*([\d.,]*)\s*sqm\s*\)?)?/i.exec(line);
       if(m){blk.prod.push({sku:m[1].trim(),yield:+m[2],sqm:m[3]?Math.round(parseFloat(m[3].replace(/,/g,''))||0):null});return}
       m=/^(N\/D|C\/D)\s*[-–:]\s*(\d+(?:\.\d+)?)\s*%/i.exec(line);if(m&&blk.prod.length){blk.prod[blk.prod.length-1][m[1].toUpperCase()==='N/D'?'nd':'cd']=+m[2];return}
-      m=/^stoppages?\s*[-–:]?\s*\(?(.*)$/i.exec(line);if(m){collecting=m[1];if(/\)\s*$/.test(m[1])||!m[1])flush();return}
+      m=/^stoppages?\s*[-–:]?\s*(.*)$/i.exec(line);if(m){collecting=m[1];if(/\)\s*$/.test(m[1]))flush();return}
     });flush()});
   out.forEach(b=>{const l=matchLine(b.name);b.line=l?l.id:'';b.dup=!!(l&&S.shiftReports.some(r=>r.line===l.id&&r.date===b.date&&r.shift===b.sid));
     const ysq=b.prod.filter(p=>p.sqm);b.yieldAvg=ysq.length?ysq.reduce((a,p)=>a+p.yield*p.sqm,0)/ysq.reduce((a,p)=>a+p.sqm,0):(b.prod.length?b.prod.reduce((a,p)=>a+p.yield,0)/b.prod.length:null)});
